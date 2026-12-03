@@ -12,25 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package queue
+package firestore
 
 import (
 	"context"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/muncus/qmcp/queue"
 )
 
 func TestFirestoreStore_DocRoundTripAndHelpers(t *testing.T) {
 	now := time.Date(2026, 11, 6, 16, 0, 0, 0, time.UTC)
-	orig := Item{
-		ID:        "abc12345",
-		Title:     "Firestore item",
-		Status:    StatusInProgress,
-		Queue:     QueueNeedsAttention,
-		Position:  2,
-		Text:      "Body text",
-		Comments: []Comment{
+	orig := queue.Item{
+		ID:       "abc12345",
+		Title:    "Firestore item",
+		Status:   queue.StatusInProgress,
+		Queue:    queue.QueueNeedsAttention,
+		Position: 2,
+		Text:     "Body text",
+		Comments: []queue.Comment{
 			{Author: "muncus", Text: "First comment", CreatedAt: now},
 		},
 		Data:      map[string]any{"env": "prod"},
@@ -45,13 +47,13 @@ func TestFirestoreStore_DocRoundTripAndHelpers(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", got, orig)
 	}
 
-	// Verify insertAndRenumberItems 1-indexed positioning.
-	var list []Item
-	list, placed1 := insertAndRenumberItems(list, Item{ID: "1", Title: "One"}, 0)
+	// Verify InsertAndRenumberItems 1-indexed positioning.
+	var list []queue.Item
+	list, placed1 := queue.InsertAndRenumberItems(list, queue.Item{ID: "1", Title: "One"}, 0)
 	if placed1.Position != 1 || len(list) != 1 {
 		t.Fatalf("unexpected first insert: %+v", placed1)
 	}
-	list, placed2 := insertAndRenumberItems(list, Item{ID: "2", Title: "Two"}, 1)
+	list, placed2 := queue.InsertAndRenumberItems(list, queue.Item{ID: "2", Title: "Two"}, 1)
 	if placed2.Position != 1 || list[0].ID != "2" || list[1].ID != "1" || list[1].Position != 2 {
 		t.Fatalf("unexpected prepend insert: %+v", list)
 	}
@@ -70,10 +72,10 @@ func TestFirestoreStore_Validation(t *testing.T) {
 	if _, err := s.ListQueues(ctx, ""); err == nil {
 		t.Errorf("expected error for empty identity in ListQueues")
 	}
-	if _, err := s.GetQueue(ctx, GetQueueOptions{Identity: "alice", Queue: "Invalid"}); err == nil {
+	if _, err := s.GetQueue(ctx, queue.GetQueueOptions{Identity: "alice", Queue: "Invalid"}); err == nil {
 		t.Errorf("expected error for invalid queue in GetQueue")
 	}
-	if _, err := s.UpsertItem(ctx, "alice", Item{}); err == nil {
+	if _, err := s.UpsertItem(ctx, "alice", queue.Item{}); err == nil {
 		t.Errorf("expected error for empty title in UpsertItem")
 	}
 }
@@ -89,11 +91,11 @@ func TestFirestoreStore_Emulator(t *testing.T) {
 	}
 	defer s.Close()
 
-	it, err := s.UpsertItem(ctx, "alice", Item{Title: "Emulator task"})
+	it, err := s.UpsertItem(ctx, "alice", queue.Item{Title: "Emulator task"})
 	if err != nil {
 		t.Fatalf("UpsertItem failed: %v", err)
 	}
-	if it.Position != 1 || it.Queue != QueueInbox {
+	if it.Position != 1 || it.Queue != queue.QueueInbox {
 		t.Fatalf("unexpected inserted item: %+v", it)
 	}
 }

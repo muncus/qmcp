@@ -27,9 +27,10 @@ import (
 )
 
 const (
-	MCPAppsExtensionID = "io.modelcontextprotocol/ui"
-	MCPAppMIMEType     = "text/html;profile=mcp-app"
-	MCPAppResourceURI  = "ui://qmcp/board"
+	MCPAppsExtensionID       = "io.modelcontextprotocol/ui"
+	AntigravityUIExtensionID = "com.google.antigravity/ui"
+	MCPAppMIMEType           = "text/html;profile=mcp-app"
+	MCPAppResourceURI        = "ui://qmcp/board"
 )
 
 //go:embed ui/index.html
@@ -41,6 +42,17 @@ func mcpAppToolMeta() mcp.Meta {
 			"resourceUri": MCPAppResourceURI,
 		},
 	}
+}
+
+func mcpAppEntrypointToolMeta(title string) mcp.Meta {
+	meta := mcpAppToolMeta()
+	meta[AntigravityUIExtensionID] = map[string]any{
+		"entrypoints": []map[string]any{
+			{"type": "aux_pane", "title": title},
+			{"type": "global", "title": title},
+		},
+	}
+	return meta
 }
 
 func registerMCPAppResource(srv *mcp.Server) {
@@ -165,7 +177,7 @@ func writeAPIError(w http.ResponseWriter, status int, err error) {
 func loadItemsByQueue(ctx context.Context, store queue.Store, identity string, allOwners bool, queues []queue.QueueSummary) (map[queue.QueueName][]queue.Item, error) {
 	out := make(map[queue.QueueName][]queue.Item, len(queues))
 	for _, q := range queues {
-		if q.Name == queue.QueueArchive {
+		if q.Name == queue.QueueArchive || q.Name == queue.QueueScheduled {
 			continue
 		}
 		items, err := store.GetQueue(ctx, queue.GetQueueOptions{

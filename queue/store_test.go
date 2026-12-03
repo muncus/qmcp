@@ -209,8 +209,8 @@ func TestJSONLStore_MultiUserFilteringAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListQueues failed: %v", err)
 	}
-	if len(summaries) != 4 {
-		t.Fatalf("expected 4 queues, got %d", len(summaries))
+	if len(summaries) != 5 {
+		t.Fatalf("expected 5 queues, got %d", len(summaries))
 	}
 	if summaries[0].Name != QueueInbox || summaries[0].TotalCount != 3 || summaries[0].CallerCount != 2 {
 		t.Errorf("unexpected Inbox summary for alice: %+v", summaries[0])
@@ -320,5 +320,139 @@ func TestJSONLStore_OwnerAndAssigneeSplit(t *testing.T) {
 	}
 	if len(byAssignee) != 1 || byAssignee[0].ID != created.ID {
 		t.Errorf("expected 1 item when filtering by Assignee='agent-1', got %+v", byAssignee)
+	}
+}
+
+func TestJSONLStore_RecurringTasksLifecycleAndTrigger(t *testing.T) {
+	ctx := context.Background()
+	storeFile := filepath.Join(t.TempDir(), "items.jsonl")
+	s, err := NewJSONLStore(storeFile)
+	if err != nil {
+		t.Fatalf("NewJSONLStore failed: %v", err)
+	}
+
+	now := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+
+	rt, err := s.UpsertRecurringTask(ctx, "alice", RecurringTask{
+		Title:    "Daily standup",
+		Text:     "Check metrics and queue",
+		Schedule: "@hourly",
+		Assignee: "agy-qmcp",
+		Data:     map[string]any{"kind": "standup"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertRecurringTask failed: %v", err)
+	}
+	if rt.ID == "" || rt.Owner != "alice" || rt.Paused {
+		t.Fatalf("unexpected recurring task: %+v", rt)
+	}
+	wantNext := time.Date(2026, 11, 17, 11, 0, 0, 0, time.UTC)
+	if !rt.NextRunAt.Equal(wantNext) {
+		t.Errorf("expected NextRunAt=%v, got %v", wantNext, rt.NextRunAt)
+	}
+
+	// Not due yet at 10:30.
+	spawned, err := s.TriggerDueRecurringTasks(ctx, now.Add(30*time.Minute))
+	if err != nil || len(spawned) != 0 {
+		t.Fatalf("expected 0 spawned items before due time, got %d (err=%v)", len(spawned), err)
+	}
+
+	// Due at 11:00 -> spawns Inbox item and advances NextRunAt to 12:00.
+	fireTime := wantNext
+	spawned, err = s.TriggerDueRecurringTasks(ctx, fireTime)
+	if err != nil {
+		t.Fatalf("TriggerDueRecurringTasks failed: %v", err)
+	}
+	if len(spawned) != 1 {
+		t.Fatalf("expected 1 spawned item, got %d", len(spawned))
+	}
+	if spawned[0].Queue != QueueInbox || spawned[0].Status != StatusOpen || spawned[0].Owner != "alice" || spawned[0].Assignee != "agy-qmcp" {
+		t.Errorf("unexpected spawned item: %+v", spawned[0])
+	}
+	if spawned[0].Data["recurring_task_id"] != rt.ID {
+		t.Errorf("expected recurring_task_id=%q in spawned item data, got %+v", rt.ID, spawned[0].Data)
+	}
+
+	// Reload from disk and verify recurring task persisted with updated NextRunAt & LastRunAt.
+	s2, err := NewJSONLStore(storeFile)
+	if err != nil {
+		t.Fatalf("reload NewJSONLStore failed: %v", err)
+	}
+	tasks, err := s2.ListRecurringTasks(ctx, ListRecurringOptions{Identity: "alice", IncludePaused: true})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 recurring task after reload, got %+v (err=%v)", tasks, err)
+	}
+	wantNext2 := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	if !tasks[0].NextRunAt.Equal(wantNext2) || !tasks[0].LastRunAt.Equal(fireTime) {
+		t.Errorf("unexpected timestamps after trigger: NextRunAt=%v LastRunAt=%v", tasks[0].NextRunAt, tasks[0].LastRunAt)
+	}
+
+	// Pause the task -> should not trigger at 12:00 and should be excluded when IncludePaused is false.
+	rt.Paused = true
+	if _, err := s2.UpsertRecurringTask(ctx, "alice", rt); err != nil {
+		t.Fatalf("pause UpsertRecurringTask failed: %v", err)
+	}
+	active, err := s2.ListRecurringTasks(ctx, ListRecurringOptions{Identity: "alice", IncludePaused: false})
+	if err != nil || len(active) != 0 {
+		t.Errorf("expected 0 active recurring tasks when paused, got %+v (err=%v)", active, err)
+	}
+	spawned2, err := s2.TriggerDueRecurringTasks(ctx, wantNext2)
+	if err != nil || len(spawned2) != 0 {
+		t.Errorf("expected paused task not to trigger, got %d (err=%v)", len(spawned2), err)
+	}
+}
+
+func TestJSONLStore_DeliverAtAndDeliverDueItems(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	s, err := NewJSONLStore(filepath.Join(t.TempDir(), "qmcp.jsonl"))
+	if err != nil {
+		t.Fatalf("NewJSONLStore failed: %v", err)
+	}
+
+	// Scheduled queue without DeliverAt should fail.
+	if _, err := s.UpsertItem(ctx, "alice", Item{
+		Title: "Missing deliver_at",
+		Queue: QueueScheduled,
+	}); err == nil {
+		t.Fatalf("expected error for QueueScheduled without DeliverAt")
+	}
+
+	future := time.Now().UTC().Add(30 * time.Minute)
+	created, err := s.UpsertItem(ctx, "alice", Item{
+		Title:     "Delayed Task",
+		DeliverAt: future,
+		Assignee:  "agy-qmcp",
+	})
+	if err != nil {
+		t.Fatalf("UpsertItem with DeliverAt failed: %v", err)
+	}
+	if created.Queue != QueueScheduled {
+		t.Fatalf("expected QueueScheduled, got %q", created.Queue)
+	}
+
+	inbox, err := s.GetQueue(ctx, GetQueueOptions{Identity: "alice", Queue: QueueInbox})
+	if err != nil || len(inbox) != 0 {
+		t.Fatalf("expected 0 Inbox items before DeliverAt, got %+v (err=%v)", inbox, err)
+	}
+
+	// DeliverDueItems before due time -> nothing moved.
+	if delivered, err := s.DeliverDueItems(ctx, time.Now().UTC()); err != nil || len(delivered) != 0 {
+		t.Fatalf("expected 0 delivered before due time, got %d (err=%v)", len(delivered), err)
+	}
+
+	// DeliverDueItems after due time -> moved to Inbox with DeliverAt cleared.
+	delivered, err := s.DeliverDueItems(ctx, future.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("DeliverDueItems failed: %v", err)
+	}
+	if len(delivered) != 1 || delivered[0].ID != created.ID || delivered[0].Queue != QueueInbox || !delivered[0].DeliverAt.IsZero() {
+		t.Fatalf("unexpected delivered items: %+v", delivered)
+	}
+	sched, err := s.GetQueue(ctx, GetQueueOptions{Identity: "alice", Queue: QueueScheduled})
+	if err != nil || len(sched) != 0 {
+		t.Fatalf("expected empty Scheduled queue after delivery, got %+v (err=%v)", sched, err)
 	}
 }

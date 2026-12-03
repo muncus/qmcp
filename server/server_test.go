@@ -130,13 +130,23 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(toolsRes.Tools) != 4 {
-		t.Fatalf("expected 4 tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(toolsRes.Tools))
 	}
 	for _, tool := range toolsRes.Tools {
 		uiMeta, ok := tool.Meta["ui"].(map[string]any)
 		if !ok || uiMeta["resourceUri"] != MCPAppResourceURI {
 			t.Errorf("tool %q missing expected _meta.ui.resourceUri=%q: %+v", tool.Name, MCPAppResourceURI, tool.Meta)
+		}
+		if tool.Name == "list_queues" {
+			agMeta, ok := tool.Meta[AntigravityUIExtensionID].(map[string]any)
+			if !ok {
+				t.Fatalf("list_queues missing %q metadata: %+v", AntigravityUIExtensionID, tool.Meta)
+			}
+			entrypoints, ok := agMeta["entrypoints"].([]any)
+			if !ok || len(entrypoints) != 2 {
+				t.Fatalf("expected 2 antigravity entrypoints on list_queues, got %+v", agMeta["entrypoints"])
+			}
 		}
 	}
 
@@ -152,9 +162,19 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResource(%q) failed: %v", MCPAppResourceURI, err)
 	}
-	if len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "A2UISurfaceState") {
+	if len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "A2UISurfaceState") || !strings.Contains(readRes.Contents[0].Text, "ui/notifications/size-changed") {
 		t.Fatalf("unexpected MCP App HTML contents")
 	}
+
+	// 1c. Verify list_queues supports empty {} arguments (for Antigravity entrypoint launches).
+	emptyListRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_queues",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("CallTool list_queues({}) failed: %v", err)
+	}
+	assertValidA2UIResource(t, validator, emptyListRes, "qmcp-queues")
 
 	// 2. Insert an item via upsert_item with >= 200 chars of Markdown text to verify truncation vs Modal detail view.
 	longText := strings.Repeat("Check **concurrency** edge cases and locks. ", 6) + "TAIL_MARKER_BEYOND_200_CHARS"
@@ -191,8 +211,8 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 		t.Fatalf("CallTool list_queues failed: %v", err)
 	}
 	listed := decodeStructured[ListQueuesOutput](t, listRes)
-	if len(listed.Queues) != 4 {
-		t.Fatalf("expected 4 queues, got %d", len(listed.Queues))
+	if len(listed.Queues) != 5 {
+		t.Fatalf("expected 5 queues, got %d", len(listed.Queues))
 	}
 	if listed.Queues[0].Name != queue.QueueInbox || listed.Queues[0].TotalCount != 1 || listed.Queues[0].CallerCount != 1 {
 		t.Errorf("unexpected Inbox counts: %+v", listed.Queues[0])
@@ -213,7 +233,7 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 	if modalComp, ok := boardSurf.Component("lane-0-item-0-detail-modal"); !ok || modalComp.Modal == nil || modalComp.Modal.Content != "lane-0-item-0-modal-content" {
 		t.Errorf("expected A2UI Modal component on card, got %+v", modalComp)
 	}
-	if queuePicker, ok := boardSurf.Component("lane-0-item-0-edit-queue-input"); !ok || queuePicker.ChoicePicker == nil || len(queuePicker.ChoicePicker.Options) != 4 {
+	if queuePicker, ok := boardSurf.Component("lane-0-item-0-edit-queue-input"); !ok || queuePicker.ChoicePicker == nil || len(queuePicker.ChoicePicker.Options) != 5 {
 		t.Errorf("expected queue ChoicePicker in modal edit view, got %+v", queuePicker)
 	}
 	if statusPicker, ok := boardSurf.Component("lane-0-item-0-edit-status-input"); !ok || statusPicker.ChoicePicker == nil || len(statusPicker.ChoicePicker.Options) != 5 {
@@ -472,5 +492,130 @@ func TestCollectIdentities_MostRecent20(t *testing.T) {
 	}
 	if got[1] != "user-Y" {
 		t.Errorf("expected most recently updated 'user-Y' second, got %q", got[1])
+	}
+}
+
+func TestRecurringTasksToolsAndA2UISurface(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := queue.NewJSONLStore(filepath.Join(t.TempDir(), "qmcp.jsonl"))
+	if err != nil {
+		t.Fatalf("NewJSONLStore failed: %v", err)
+	}
+
+	// Create recurring task via dispatchTool.
+	outRaw, msgs, err := dispatchTool(ctx, store, "upsert_recurring_task", json.RawMessage(`{
+		"identity": "muncus",
+		"title": "Daily Standup",
+		"schedule": "0 9 * * 1-5",
+		"assignee": "agy-qmcp",
+		"text": "Post daily summary"
+	}`))
+	if err != nil {
+		t.Fatalf("upsert_recurring_task failed: %v", err)
+	}
+	upsertOut, ok := outRaw.(UpsertRecurringTaskOutput)
+	if !ok {
+		t.Fatalf("unexpected output type %T", outRaw)
+	}
+	if upsertOut.Task.ID == "" || upsertOut.Task.Paused {
+		t.Fatalf("unexpected created recurring task: %+v", upsertOut.Task)
+	}
+
+	validator := newTestValidator(t)
+	rawTaskMsgs, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatalf("marshal task A2UI failed: %v", err)
+	}
+	if err := validator.ValidateJSON(rawTaskMsgs); err != nil {
+		t.Fatalf("task A2UI surface failed schema validation: %v", err)
+	}
+
+	// Pause it via upsert_recurring_task.
+	_, _, err = dispatchTool(ctx, store, "upsert_recurring_task", json.RawMessage(`{
+		"identity": "muncus",
+		"id": "`+upsertOut.Task.ID+`",
+		"title": "Daily Standup",
+		"schedule": "0 9 * * 1-5",
+		"paused": true
+	}`))
+	if err != nil {
+		t.Fatalf("pause upsert_recurring_task failed: %v", err)
+	}
+
+	// List without include_paused -> 0.
+	listOutRaw, _, err := dispatchTool(ctx, store, "list_recurring_tasks", json.RawMessage(`{"identity":"muncus"}`))
+	if err != nil {
+		t.Fatalf("list_recurring_tasks failed: %v", err)
+	}
+	if len(listOutRaw.(ListRecurringTasksOutput).Tasks) != 0 {
+		t.Fatalf("expected 0 active tasks when paused")
+	}
+
+	// List with include_paused -> 1 and valid A2UI surface.
+	listOutRaw, listMsgs, err := dispatchTool(ctx, store, "list_recurring_tasks", json.RawMessage(`{"identity":"muncus","include_paused":true}`))
+	if err != nil {
+		t.Fatalf("list_recurring_tasks(include_paused) failed: %v", err)
+	}
+	listOut := listOutRaw.(ListRecurringTasksOutput)
+	if len(listOut.Tasks) != 1 || !listOut.Tasks[0].Paused {
+		t.Fatalf("expected 1 paused task, got %+v", listOut.Tasks)
+	}
+
+	rawListMsgs, err := json.Marshal(listMsgs)
+	if err != nil {
+		t.Fatalf("marshal list A2UI failed: %v", err)
+	}
+	if err := validator.ValidateJSON(rawListMsgs); err != nil {
+		t.Fatalf("recurring list A2UI surface failed schema validation: %v", err)
+	}
+}
+
+func TestDelayedItemDelivery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := queue.NewJSONLStore(filepath.Join(t.TempDir(), "qmcp.jsonl"))
+	if err != nil {
+		t.Fatalf("NewJSONLStore failed: %v", err)
+	}
+
+	outRaw, msgs, err := dispatchTool(ctx, store, "upsert_item", json.RawMessage(`{
+		"identity": "muncus",
+		"title": "Remind me later",
+		"deliver_at": "in 1h",
+		"text": "Check deployment"
+	}`))
+	if err != nil {
+		t.Fatalf("upsert_item with deliver_at failed: %v", err)
+	}
+	upsertOut := outRaw.(UpsertItemOutput)
+	if upsertOut.Item.Queue != queue.QueueScheduled || upsertOut.Item.DeliverAt.IsZero() {
+		t.Fatalf("expected item routed to Scheduled with DeliverAt set, got %+v", upsertOut.Item)
+	}
+
+	validator := newTestValidator(t)
+	rawMsgs, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatalf("marshal A2UI failed: %v", err)
+	}
+	if err := validator.ValidateJSON(rawMsgs); err != nil {
+		t.Fatalf("scheduled item A2UI surface failed schema validation: %v", err)
+	}
+
+	// Not yet due.
+	delivered, err := store.DeliverDueItems(ctx, time.Now().UTC())
+	if err != nil || len(delivered) != 0 {
+		t.Fatalf("expected 0 delivered before due time, got %d, err=%v", len(delivered), err)
+	}
+
+	// Due 2h from now.
+	delivered, err = store.DeliverDueItems(ctx, time.Now().UTC().Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("DeliverDueItems failed: %v", err)
+	}
+	if len(delivered) != 1 || delivered[0].Queue != queue.QueueInbox || !delivered[0].DeliverAt.IsZero() {
+		t.Fatalf("expected 1 delivered item in Inbox with cleared DeliverAt, got %+v", delivered)
 	}
 }

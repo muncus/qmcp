@@ -28,6 +28,7 @@ const (
 	QueueInbox          QueueName = "Inbox"
 	QueueOutbox         QueueName = "Outbox"
 	QueueNeedsAttention QueueName = "Needs Attention"
+	QueueScheduled      QueueName = "Scheduled"
 	QueueArchive        QueueName = "Archive"
 )
 
@@ -36,6 +37,7 @@ var StandardQueues = []QueueName{
 	QueueInbox,
 	QueueOutbox,
 	QueueNeedsAttention,
+	QueueScheduled,
 	QueueArchive,
 }
 
@@ -44,7 +46,7 @@ func ValidateQueue(q QueueName) error {
 	if slices.Contains(StandardQueues, q) {
 		return nil
 	}
-	return fmt.Errorf("invalid queue %q (valid queues: Inbox, Outbox, Needs Attention, Archive)", q)
+	return fmt.Errorf("invalid queue %q (valid queues: Inbox, Outbox, Needs Attention, Scheduled, Archive)", q)
 }
 
 // Status represents the lifecycle state of an Item.
@@ -100,6 +102,7 @@ type Item struct {
 	Links     []string       `json:"links,omitempty" jsonschema:"List of URLs, URIs, or item references"`
 	Owner     string         `json:"owner" jsonschema:"Identity string of the item owner (requester)"`
 	Assignee  string         `json:"assignee,omitempty" jsonschema:"Identity string of the user or agent currently working on the item"`
+	DeliverAt time.Time      `json:"deliver_at" jsonschema:"Optional RFC3339 UTC timestamp for delayed one-time delivery to Inbox"`
 	UpdatedAt time.Time      `json:"updated_at" jsonschema:"RFC3339 timestamp of last modification"`
 }
 
@@ -129,4 +132,37 @@ type GetQueueOptions struct {
 	Status    Status
 	Limit     int
 	Offset    int
+}
+
+// RecurringTask defines a scheduled task template that spawns an Inbox Item
+// whenever its schedule triggers.
+type RecurringTask struct {
+	ID        string         `json:"id" jsonschema:"Unique identifier of the recurring task"`
+	Title     string         `json:"title" jsonschema:"Title for spawned Inbox items"`
+	Text      string         `json:"text,omitempty" jsonschema:"Markdown description for spawned Inbox items"`
+	Data      map[string]any `json:"data,omitempty" jsonschema:"Arbitrary structured key-value metadata for spawned items"`
+	Links     []string       `json:"links,omitempty" jsonschema:"List of URLs, URIs, or item references for spawned items"`
+	Owner     string         `json:"owner" jsonschema:"Identity string of the task owner (requester)"`
+	Assignee  string         `json:"assignee,omitempty" jsonschema:"Optional default assignee for spawned items"`
+	Schedule  string         `json:"schedule" jsonschema:"5-field UTC cron expression (e.g. '0 9 * * 1-5') or '@hourly', '@daily', '@weekly', '@monthly', '@every 15m'"`
+	Paused    bool           `json:"paused" jsonschema:"Whether the recurring schedule is paused"`
+	NextRunAt time.Time      `json:"next_run_at" jsonschema:"RFC3339 UTC timestamp of the next scheduled trigger"`
+	LastRunAt time.Time      `json:"last_run_at" jsonschema:"RFC3339 UTC timestamp of the most recent trigger"`
+	UpdatedAt time.Time      `json:"updated_at" jsonschema:"RFC3339 UTC timestamp of last modification"`
+}
+
+// Clone returns a deep copy of the RecurringTask so callers cannot mutate store state.
+func (rt RecurringTask) Clone() RecurringTask {
+	out := rt
+	out.Data = maps.Clone(rt.Data)
+	out.Links = slices.Clone(rt.Links)
+	return out
+}
+
+// ListRecurringOptions specifies filtering parameters for ListRecurringTasks.
+type ListRecurringOptions struct {
+	Identity      string
+	Owner         string
+	AllOwners     bool
+	IncludePaused bool
 }

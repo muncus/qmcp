@@ -16,12 +16,14 @@ package queue
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +38,15 @@ type Store interface {
 	GetQueue(ctx context.Context, opts GetQueueOptions) ([]Item, error)
 	UpsertItem(ctx context.Context, identity string, item Item) (Item, error)
 	AddComment(ctx context.Context, identity, itemID, text string) (Item, error)
+	DeliverDueItems(ctx context.Context, now time.Time) ([]Item, error)
+	RecurringStore
+}
+
+// RecurringStore defines persistence and triggering operations for recurring tasks.
+type RecurringStore interface {
+	ListRecurringTasks(ctx context.Context, opts ListRecurringOptions) ([]RecurringTask, error)
+	UpsertRecurringTask(ctx context.Context, identity string, task RecurringTask) (RecurringTask, error)
+	TriggerDueRecurringTasks(ctx context.Context, now time.Time) ([]Item, error)
 }
 
 // ChangeNotifier is an optional interface implemented by stores that can push
@@ -47,12 +58,14 @@ type ChangeNotifier interface {
 // JSONLStore is an in-memory Store implementation that loads items from a JSONL
 // file at startup and atomically flushes the state to disk on every write.
 type JSONLStore struct {
-	mu          sync.RWMutex
-	filePath    string
-	lastModTime time.Time
-	lastSize    int64
-	queues      map[QueueName][]Item
-	now         func() time.Time
+	mu            sync.RWMutex
+	filePath      string
+	recurringPath string
+	lastModTime   time.Time
+	lastSize      int64
+	queues        map[QueueName][]Item
+	recurring     map[string]RecurringTask
+	now           func() time.Time
 
 	subMu sync.Mutex
 	subs  map[chan struct{}]struct{}
@@ -62,17 +75,30 @@ type JSONLStore struct {
 // If filePath does not exist yet, it starts empty and creates the file on first write.
 // If filePath is empty, the store operates purely in-memory.
 func NewJSONLStore(filePath string) (*JSONLStore, error) {
+	var recurringPath string
+	if filePath != "" {
+		if base, ok := strings.CutSuffix(filePath, ".jsonl"); ok {
+			recurringPath = base + ".recurring.jsonl"
+		} else {
+			recurringPath = filePath + ".recurring.jsonl"
+		}
+	}
 	s := &JSONLStore{
-		filePath: filePath,
-		queues:   make(map[QueueName][]Item, len(StandardQueues)),
-		now:      func() time.Time { return time.Now().UTC() },
-		subs:     make(map[chan struct{}]struct{}),
+		filePath:      filePath,
+		recurringPath: recurringPath,
+		queues:        make(map[QueueName][]Item, len(StandardQueues)),
+		recurring:     make(map[string]RecurringTask),
+		now:           func() time.Time { return time.Now().UTC() },
+		subs:          make(map[chan struct{}]struct{}),
 	}
 	for _, q := range StandardQueues {
 		s.queues[q] = nil
 	}
 	if filePath != "" {
 		if err := s.loadLocked(); err != nil {
+			return nil, err
+		}
+		if err := s.loadRecurringLocked(); err != nil {
 			return nil, err
 		}
 	}
@@ -207,7 +233,7 @@ func (s *JSONLStore) loadLocked() error {
 
 	// Sort each queue by Position ascending (tie-breaking by UpdatedAt, then ID) and normalize 1-indexed positions.
 	for q, list := range s.queues {
-		sortItemsByPosition(list)
+		SortItemsByPosition(list)
 		for i := range list {
 			list[i].Position = i + 1
 		}
@@ -223,7 +249,86 @@ func (s *JSONLStore) flushLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	dir := filepath.Dir(s.filePath)
+	err := writeJSONLAtomically(s.filePath, func(enc *json.Encoder) error {
+		for _, q := range StandardQueues {
+			for _, it := range s.queues[q] {
+				if err := enc.Encode(it); err != nil {
+					return fmt.Errorf("encode item %q: %w", it.ID, err)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(s.filePath); err == nil {
+		s.lastModTime = info.ModTime()
+		s.lastSize = info.Size()
+	}
+	return nil
+}
+
+func (s *JSONLStore) loadRecurringLocked() error {
+	if s.recurringPath == "" {
+		return nil
+	}
+	f, err := os.Open(s.recurringPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open recurring file %q: %w", s.recurringPath, err)
+	}
+	defer f.Close()
+
+	loaded := make(map[string]RecurringTask)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rt RecurringTask
+		if err := json.Unmarshal([]byte(line), &rt); err != nil {
+			return fmt.Errorf("parse %q line %d: %w", s.recurringPath, lineNum, err)
+		}
+		if rt.ID == "" {
+			return fmt.Errorf("parse %q line %d: recurring task missing id", s.recurringPath, lineNum)
+		}
+		loaded[rt.ID] = rt.Clone()
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan recurring file %q: %w", s.recurringPath, err)
+	}
+	s.recurring = loaded
+	return nil
+}
+
+func (s *JSONLStore) flushRecurringLocked() error {
+	if s.recurringPath == "" {
+		return nil
+	}
+	return writeJSONLAtomically(s.recurringPath, func(enc *json.Encoder) error {
+		ids := make([]string, 0, len(s.recurring))
+		for id := range s.recurring {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			if err := enc.Encode(s.recurring[id]); err != nil {
+				return fmt.Errorf("encode recurring task %q: %w", id, err)
+			}
+		}
+		return nil
+	})
+}
+
+func writeJSONLAtomically(path string, encodeFn func(*json.Encoder) error) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create store directory %q: %w", dir, err)
 	}
@@ -245,14 +350,9 @@ func (s *JSONLStore) flushLocked() error {
 	enc := json.NewEncoder(bw)
 	enc.SetEscapeHTML(false)
 
-	for _, q := range StandardQueues {
-		for _, it := range s.queues[q] {
-			if err := enc.Encode(it); err != nil {
-				return fmt.Errorf("encode item %q: %w", it.ID, err)
-			}
-		}
+	if err := encodeFn(enc); err != nil {
+		return err
 	}
-
 	if err := bw.Flush(); err != nil {
 		return fmt.Errorf("flush store buffer: %w", err)
 	}
@@ -262,12 +362,8 @@ func (s *JSONLStore) flushLocked() error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp store file: %w", err)
 	}
-	if err := os.Rename(tmpName, s.filePath); err != nil {
-		return fmt.Errorf("rename temp store file to %q: %w", s.filePath, err)
-	}
-	if info, err := os.Stat(s.filePath); err == nil {
-		s.lastModTime = info.ModTime()
-		s.lastSize = info.Size()
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename temp store file to %q: %w", path, err)
 	}
 	cleanup = false
 	return nil
@@ -304,7 +400,7 @@ func (s *JSONLStore) ListQueues(_ context.Context, identity string) ([]QueueSumm
 
 // GetQueue returns items in a queue matching the specified filters, ordered by position ascending.
 func (s *JSONLStore) GetQueue(_ context.Context, opts GetQueueOptions) ([]Item, error) {
-	opts, allOwners, err := validateGetQueueOptions(opts)
+	opts, allOwners, err := ValidateGetQueueOptions(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -313,13 +409,13 @@ func (s *JSONLStore) GetQueue(_ context.Context, opts GetQueueOptions) ([]Item, 
 	s.reloadIfChangedLocked()
 	defer s.mu.Unlock()
 
-	return filterAndPaginateItems(s.queues[opts.Queue], opts, allOwners), nil
+	return FilterAndPaginateItems(s.queues[opts.Queue], opts, allOwners), nil
 }
 
 // UpsertItem creates a new item if item.ID is empty, or replaces an existing item if item.ID is set.
 func (s *JSONLStore) UpsertItem(_ context.Context, identity string, item Item) (Item, error) {
 	rawComments := item.Comments
-	identity, item, err := validateUpsertInput(identity, item)
+	identity, item, err := ValidateUpsertInput(identity, item)
 	if err != nil {
 		return Item{}, err
 	}
@@ -329,10 +425,10 @@ func (s *JSONLStore) UpsertItem(_ context.Context, identity string, item Item) (
 
 	item.UpdatedAt = s.now()
 	stored := item.Clone()
-	stored.Comments = normalizeComments(stored.Comments, identity, item.UpdatedAt)
+	stored.Comments = NormalizeComments(stored.Comments, identity, item.UpdatedAt)
 
 	if stored.ID == "" {
-		stored = applyInsertDefaults(identity, stored)
+		stored = ApplyInsertDefaults(identity, stored)
 		id, err := s.generateUniqueIDLocked()
 		if err != nil {
 			s.mu.Unlock()
@@ -357,7 +453,7 @@ func (s *JSONLStore) UpsertItem(_ context.Context, identity string, item Item) (
 		s.mu.Unlock()
 		return Item{}, fmt.Errorf("item %q not found", stored.ID)
 	}
-	stored = mergeExistingOnUpdate(identity, stored, s.queues[oldQueue][oldIdx], rawComments)
+	stored = MergeExistingOnUpdate(identity, stored, s.queues[oldQueue][oldIdx], rawComments)
 	oldPos := oldIdx + 1
 
 	targetPos := stored.Position
@@ -383,9 +479,209 @@ func (s *JSONLStore) UpsertItem(_ context.Context, identity string, item Item) (
 	return res, nil
 }
 
+// ListRecurringTasks returns recurring tasks matching opts.
+func (s *JSONLStore) ListRecurringTasks(_ context.Context, opts ListRecurringOptions) ([]RecurringTask, error) {
+	s.mu.RLock()
+	tasks := make([]RecurringTask, 0, len(s.recurring))
+	for _, rt := range s.recurring {
+		tasks = append(tasks, rt)
+	}
+	s.mu.RUnlock()
+	return FilterRecurringTasks(tasks, opts)
+}
+
+// UpsertRecurringTask creates a new recurring task or updates an existing one.
+func (s *JSONLStore) UpsertRecurringTask(_ context.Context, identity string, task RecurringTask) (RecurringTask, error) {
+	identity, task, err := ValidateRecurringInput(identity, task)
+	if err != nil {
+		return RecurringTask{}, err
+	}
+
+	s.mu.Lock()
+	now := s.now()
+	var existingPtr *RecurringTask
+	if task.ID != "" {
+		existing, ok := s.recurring[task.ID]
+		if !ok {
+			s.mu.Unlock()
+			return RecurringTask{}, fmt.Errorf("recurring task %q not found", task.ID)
+		}
+		existingPtr = &existing
+	}
+	stored, err := PrepareRecurringUpsert(identity, task, existingPtr, now)
+	if err != nil {
+		s.mu.Unlock()
+		return RecurringTask{}, err
+	}
+	if stored.ID == "" {
+		id, err := s.generateUniqueRecurringIDLocked()
+		if err != nil {
+			s.mu.Unlock()
+			return RecurringTask{}, err
+		}
+		stored.ID = id
+	}
+	prev, hadPrev := s.recurring[stored.ID]
+	s.recurring[stored.ID] = stored.Clone()
+	if err := s.flushRecurringLocked(); err != nil {
+		if hadPrev {
+			s.recurring[stored.ID] = prev
+		} else {
+			delete(s.recurring, stored.ID)
+		}
+		s.mu.Unlock()
+		return RecurringTask{}, err
+	}
+	res := stored.Clone()
+	s.mu.Unlock()
+	s.notifySubscribers()
+	return res, nil
+}
+
+// TriggerDueRecurringTasks spawns Inbox items for all non-paused recurring tasks
+// whose NextRunAt <= now and advances their NextRunAt.
+func (s *JSONLStore) TriggerDueRecurringTasks(_ context.Context, now time.Time) ([]Item, error) {
+	now = now.UTC()
+	s.mu.Lock()
+	s.reloadIfChangedLocked()
+
+	var dueIDs []string
+	for id, rt := range s.recurring {
+		if !rt.Paused && !rt.NextRunAt.After(now) {
+			dueIDs = append(dueIDs, id)
+		}
+	}
+	if len(dueIDs) == 0 {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	slices.Sort(dueIDs)
+
+	prevInbox := slices.Clone(s.queues[QueueInbox])
+	prevRecurring := maps.Clone(s.recurring)
+
+	spawned := make([]Item, 0, len(dueIDs))
+	for _, id := range dueIDs {
+		rt := s.recurring[id]
+		next, err := NextRunTime(rt.Schedule, now)
+		if err != nil {
+			s.queues[QueueInbox] = prevInbox
+			s.recurring = prevRecurring
+			s.mu.Unlock()
+			return nil, fmt.Errorf("compute next run for recurring task %q: %w", id, err)
+		}
+		itemID, err := s.generateUniqueIDLocked()
+		if err != nil {
+			s.queues[QueueInbox] = prevInbox
+			s.recurring = prevRecurring
+			s.mu.Unlock()
+			return nil, err
+		}
+		item := BuildTriggeredInboxItem(rt, now)
+		item.ID = itemID
+		placed := s.insertIntoQueueLocked(QueueInbox, item, 0)
+		spawned = append(spawned, placed.Clone())
+
+		rt.LastRunAt = now
+		rt.NextRunAt = next
+		rt.UpdatedAt = now
+		s.recurring[id] = rt
+	}
+
+	if err := s.flushLocked(); err != nil {
+		s.queues[QueueInbox] = prevInbox
+		s.recurring = prevRecurring
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.flushRecurringLocked(); err != nil {
+		s.queues[QueueInbox] = prevInbox
+		s.recurring = prevRecurring
+		_ = s.flushLocked()
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	s.notifySubscribers()
+	return spawned, nil
+}
+
+// DeliverDueItems moves non-terminal items in Scheduled whose DeliverAt <= now
+// into Inbox and clears their DeliverAt timestamp.
+func (s *JSONLStore) DeliverDueItems(_ context.Context, now time.Time) ([]Item, error) {
+	now = now.UTC()
+	s.mu.Lock()
+	s.reloadIfChangedLocked()
+
+	scheduled := s.queues[QueueScheduled]
+	var remaining []Item
+	var due []Item
+	for _, it := range scheduled {
+		if !IsTerminalStatus(it.Status) && !it.DeliverAt.IsZero() && !it.DeliverAt.After(now) {
+			due = append(due, it)
+		} else {
+			remaining = append(remaining, it)
+		}
+	}
+	if len(due) == 0 {
+		s.mu.Unlock()
+		return nil, nil
+	}
+
+	slices.SortFunc(due, func(a, b Item) int {
+		if c := a.DeliverAt.Compare(b.DeliverAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Position, b.Position); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	prevScheduled := slices.Clone(scheduled)
+	prevInbox := slices.Clone(s.queues[QueueInbox])
+
+	for i := range remaining {
+		remaining[i].Position = i + 1
+	}
+	s.queues[QueueScheduled] = remaining
+
+	delivered := make([]Item, 0, len(due))
+	for _, it := range due {
+		it.Queue = QueueInbox
+		it.DeliverAt = time.Time{}
+		it.UpdatedAt = now
+		placed := s.insertIntoQueueLocked(QueueInbox, it, 0)
+		delivered = append(delivered, placed.Clone())
+	}
+
+	if err := s.flushLocked(); err != nil {
+		s.queues[QueueScheduled] = prevScheduled
+		s.queues[QueueInbox] = prevInbox
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	s.notifySubscribers()
+	return delivered, nil
+}
+
+func (s *JSONLStore) generateUniqueRecurringIDLocked() (string, error) {
+	for range 10 {
+		id, err := GenerateRandomID()
+		if err != nil {
+			return "", err
+		}
+		if _, exists := s.recurring[id]; !exists {
+			return id, nil
+		}
+	}
+	return "", errors.New("failed to generate unique recurring task id")
+}
+
 // AddComment appends a new comment to an existing item's comment thread.
 func (s *JSONLStore) AddComment(_ context.Context, identity, itemID, text string) (Item, error) {
-	identity, itemID, text, err := validateAddCommentInput(identity, itemID, text)
+	identity, itemID, text, err := ValidateAddCommentInput(identity, itemID, text)
 	if err != nil {
 		return Item{}, err
 	}
@@ -400,7 +696,7 @@ func (s *JSONLStore) AddComment(_ context.Context, identity, itemID, text string
 	}
 
 	prevQueue := slices.Clone(s.queues[q])
-	updated := appendCommentToItem(s.queues[q][idx], identity, text, s.now())
+	updated := AppendCommentToItem(s.queues[q][idx], identity, text, s.now())
 	s.queues[q][idx] = updated
 
 	if err := s.flushLocked(); err != nil {
@@ -414,7 +710,8 @@ func (s *JSONLStore) AddComment(_ context.Context, identity, itemID, text string
 	return res, nil
 }
 
-func validateGetQueueOptions(opts GetQueueOptions) (GetQueueOptions, bool, error) {
+// ValidateGetQueueOptions normalizes and validates GetQueueOptions.
+func ValidateGetQueueOptions(opts GetQueueOptions) (GetQueueOptions, bool, error) {
 	opts.Identity = strings.TrimSpace(opts.Identity)
 	if opts.Identity == "" {
 		return opts, false, errors.New("identity is required")
@@ -439,7 +736,8 @@ func validateGetQueueOptions(opts GetQueueOptions) (GetQueueOptions, bool, error
 	return opts, allOwners, nil
 }
 
-func filterAndPaginateItems(list []Item, opts GetQueueOptions, allOwners bool) []Item {
+// FilterAndPaginateItems filters items by GetQueueOptions and applies offset/limit pagination.
+func FilterAndPaginateItems(list []Item, opts GetQueueOptions, allOwners bool) []Item {
 	matched := make([]Item, 0, len(list))
 	for _, it := range list {
 		if !matchesIdentityFilters(it, opts.Identity, opts.Owner, opts.Assignee, allOwners) {
@@ -460,7 +758,8 @@ func filterAndPaginateItems(list []Item, opts GetQueueOptions, allOwners bool) [
 	return matched
 }
 
-func validateUpsertInput(identity string, item Item) (string, Item, error) {
+// ValidateUpsertInput normalizes and validates identity and item fields for an upsert.
+func ValidateUpsertInput(identity string, item Item) (string, Item, error) {
 	identity = strings.TrimSpace(identity)
 	if identity == "" {
 		return "", Item{}, errors.New("identity is required")
@@ -474,20 +773,41 @@ func validateUpsertInput(identity string, item Item) (string, Item, error) {
 	} else if err := ValidateStatus(item.Status); err != nil {
 		return "", Item{}, err
 	}
+	if !item.DeliverAt.IsZero() {
+		item.DeliverAt = item.DeliverAt.UTC()
+	}
+	now := time.Now().UTC()
 	if item.Queue == "" {
-		item.Queue = QueueInbox
+		if !item.DeliverAt.IsZero() && item.DeliverAt.After(now) {
+			item.Queue = QueueScheduled
+		} else {
+			item.Queue = QueueInbox
+		}
 	} else if err := ValidateQueue(item.Queue); err != nil {
 		return "", Item{}, err
 	}
 	if IsTerminalStatus(item.Status) {
 		item.Queue = QueueArchive
+		item.DeliverAt = time.Time{}
+	} else if !item.DeliverAt.IsZero() {
+		if item.DeliverAt.After(now) && item.Queue == QueueInbox {
+			item.Queue = QueueScheduled
+		} else if !item.DeliverAt.After(now) && item.Queue == QueueScheduled {
+			item.Queue = QueueInbox
+			item.DeliverAt = time.Time{}
+		} else if item.Queue != QueueScheduled {
+			item.DeliverAt = time.Time{}
+		}
+	} else if item.Queue == QueueScheduled {
+		return "", Item{}, errors.New("deliver_at is required for Scheduled queue")
 	}
 	item.Owner = strings.TrimSpace(item.Owner)
 	item.Assignee = strings.TrimSpace(item.Assignee)
 	return identity, item, nil
 }
 
-func applyInsertDefaults(identity string, stored Item) Item {
+// ApplyInsertDefaults populates default owner and assignee fields for a newly inserted item.
+func ApplyInsertDefaults(identity string, stored Item) Item {
 	if stored.Owner == "" {
 		stored.Owner = identity
 	}
@@ -497,7 +817,8 @@ func applyInsertDefaults(identity string, stored Item) Item {
 	return stored
 }
 
-func mergeExistingOnUpdate(identity string, stored, existing Item, rawComments []Comment) Item {
+// MergeExistingOnUpdate preserves owner, assignee, and comments when omitted on update.
+func MergeExistingOnUpdate(identity string, stored, existing Item, rawComments []Comment) Item {
 	if stored.Owner == "" {
 		stored.Owner = existing.Owner
 		if stored.Owner == "" {
@@ -517,7 +838,8 @@ func mergeExistingOnUpdate(identity string, stored, existing Item, rawComments [
 	return stored
 }
 
-func validateAddCommentInput(identity, itemID, text string) (string, string, string, error) {
+// ValidateAddCommentInput normalizes and validates inputs for adding a comment.
+func ValidateAddCommentInput(identity, itemID, text string) (string, string, string, error) {
 	identity = strings.TrimSpace(identity)
 	if identity == "" {
 		return "", "", "", errors.New("identity is required")
@@ -533,7 +855,8 @@ func validateAddCommentInput(identity, itemID, text string) (string, string, str
 	return identity, itemID, text, nil
 }
 
-func appendCommentToItem(it Item, author, text string, now time.Time) Item {
+// AppendCommentToItem returns a cloned item with the new comment appended.
+func AppendCommentToItem(it Item, author, text string, now time.Time) Item {
 	updated := it.Clone()
 	updated.Comments = append(updated.Comments, Comment{
 		Author:    author,
@@ -563,7 +886,8 @@ func matchesIdentityFilters(it Item, identity, ownerFilter, assigneeFilter strin
 	return it.Owner == identity || it.Assignee == identity
 }
 
-func normalizeComments(comments []Comment, defaultAuthor string, now time.Time) []Comment {
+// NormalizeComments trims and fills defaults for a slice of comments.
+func NormalizeComments(comments []Comment, defaultAuthor string, now time.Time) []Comment {
 	if len(comments) == 0 {
 		return nil
 	}
@@ -606,7 +930,7 @@ func (s *JSONLStore) findByIDLocked(id string) (QueueName, int, bool) {
 func (s *JSONLStore) insertIntoQueueLocked(q QueueName, item Item, pos int) Item {
 	item.Queue = q
 	var placed Item
-	s.queues[q], placed = insertAndRenumberItems(s.queues[q], item, pos)
+	s.queues[q], placed = InsertAndRenumberItems(s.queues[q], item, pos)
 	return placed
 }
 
@@ -625,7 +949,7 @@ func (s *JSONLStore) removeFromQueueLocked(q QueueName, id string) {
 
 func (s *JSONLStore) generateUniqueIDLocked() (string, error) {
 	for range 10 {
-		id, err := generateRandomID()
+		id, err := GenerateRandomID()
 		if err != nil {
 			return "", err
 		}
@@ -636,10 +960,40 @@ func (s *JSONLStore) generateUniqueIDLocked() (string, error) {
 	return "", errors.New("failed to generate unique item id")
 }
 
-func generateRandomID() (string, error) {
+// GenerateRandomID returns a random 16-character hex ID.
+func GenerateRandomID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate random id: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// SortItemsByPosition sorts items by Position ascending, tie-breaking by UpdatedAt then ID.
+func SortItemsByPosition(list []Item) {
+	slices.SortFunc(list, func(a, b Item) int {
+		if a.Position != b.Position {
+			return a.Position - b.Position
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			if a.UpdatedAt.Before(b.UpdatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
+// InsertAndRenumberItems inserts item at 1-indexed pos (<= 0 appends) and renumbers positions 1..len.
+func InsertAndRenumberItems(list []Item, item Item, pos int) ([]Item, Item) {
+	idx := len(list)
+	if pos > 0 && pos-1 < len(list) {
+		idx = pos - 1
+	}
+	list = slices.Insert(list, idx, item)
+	for i := range list {
+		list[i].Position = i + 1
+	}
+	return list, list[idx]
 }

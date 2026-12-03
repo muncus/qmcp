@@ -420,11 +420,14 @@
       <button type="button" class="queue-tab" data-view="Inbox">Inbox</button>
       <button type="button" class="queue-tab" data-view="Outbox">Outbox</button>
       <button type="button" class="queue-tab" data-view="Needs Attention">Needs Attention</button>
+      <button type="button" class="queue-tab" data-view="Scheduled">Scheduled</button>
       <button type="button" class="queue-tab" data-view="Archive">Archive</button>
+      <button type="button" class="queue-tab" data-view="recurring">Recurring</button>
     </div>
 
     <div class="toolbar-group">
       <button type="button" id="toggle-form-btn" class="primary">Add Item</button>
+      <button type="button" id="toggle-recurring-form-btn" class="primary hidden">New Recurring Task</button>
       <button type="button" id="refresh-btn">Refresh</button>
     </div>
   </div>
@@ -441,6 +444,7 @@
           <option value="Inbox">Inbox</option>
           <option value="Outbox">Outbox</option>
           <option value="Needs Attention">Needs Attention</option>
+          <option value="Scheduled">Scheduled</option>
           <option value="Archive">Archive</option>
         </select>
       </label>
@@ -462,10 +466,49 @@
         Links (comma-separated URLs)
         <input type="text" id="form-links" placeholder="https://example.com/1, https://..." />
       </label>
+      <label class="form-field">
+        Deliver At (optional, e.g. "in 1h" or timestamp)
+        <input type="text" id="form-deliver-at" placeholder="in 1h, @in 30m, or 2026-11-25 09:00" />
+      </label>
     </div>
     <div class="toolbar-group" style="justify-content:flex-end;">
       <button type="button" id="cancel-form-btn">Cancel</button>
       <button type="submit" class="primary">Create Item</button>
+    </div>
+  </form>
+
+  <form id="recurring-drawer" class="drawer hidden">
+    <div class="form-grid">
+      <label class="form-field">
+        Title (required)
+        <input type="text" id="rec-title" required placeholder="Recurring task title..." />
+      </label>
+      <label class="form-field">
+        Schedule (UTC cron or @every/@hourly/@daily)
+        <input type="text" id="rec-schedule" required placeholder="0 9 * * 1-5 or @every 1h" />
+      </label>
+      <label class="form-field">
+        Owner (defaults to Identity)
+        <input type="text" id="rec-owner" list="qmcp-identities-list" placeholder="Optional owner override" />
+      </label>
+      <label class="form-field">
+        Assignee (optional worker)
+        <input type="text" id="rec-assignee" list="qmcp-identities-list" placeholder="Optional assignee" />
+      </label>
+    </div>
+    <div class="form-grid">
+      <label class="form-field">
+        Text / Description (Shift+Enter to submit)
+        <textarea id="rec-text" rows="2" placeholder="Optional details... (Shift+Enter to save)"></textarea>
+      </label>
+      <label class="form-field">
+        Links (comma-separated URLs)
+        <input type="text" id="rec-links" placeholder="https://example.com/1, https://..." />
+      </label>
+    </div>
+    <div class="toolbar-group" style="justify-content:flex-end;">
+      <button type="button" id="cancel-recurring-form-btn">Cancel</button>
+      <button type="submit" class="primary">Create Recurring Task</button>
     </div>
   </form>
 
@@ -730,6 +773,31 @@
             }
           });
           el.appendChild(selectEl);
+          break;
+        }
+        case "CheckBox": {
+          el = document.createElement("label");
+          el.className = "a2ui-checkbox";
+          el.style.display = "inline-flex";
+          el.style.alignItems = "center";
+          el.style.gap = "6px";
+          el.style.fontSize = "0.85rem";
+          el.dataset.id = comp.id;
+          const inputEl = document.createElement("input");
+          inputEl.type = "checkbox";
+          inputEl.checked = Boolean(this.resolveDynamic(comp.value));
+          inputEl.addEventListener("click", (e) => e.stopPropagation());
+          inputEl.addEventListener("change", () => {
+            if (comp.value && typeof comp.value === "object" && typeof comp.value.path === "string") {
+              this.setByPointer(comp.value.path, inputEl.checked);
+            }
+          });
+          el.appendChild(inputEl);
+          if (comp.label != null) {
+            const labelSpan = document.createElement("span");
+            labelSpan.textContent = String(this.resolveDynamic(comp.label));
+            el.appendChild(labelSpan);
+          }
           break;
         }
         case "TextField": {
@@ -1018,6 +1086,7 @@
         }
       }
     }
+    scheduleSizeNotification();
   }
 
   function extractA2UIFromToolResult(result) {
@@ -1095,6 +1164,10 @@
       } else if (action.event.name === "get_queue" && args.queue) {
         setActiveTab(args.queue);
         args.all_owners = allOwnersInput.checked;
+      } else if (action.event.name === "list_recurring_tasks") {
+        setActiveTab("recurring");
+        args.all_owners = allOwnersInput.checked;
+        args.include_paused = true;
       }
       if (action.event.name === "add_comment") {
         if (!args.text || !String(args.text).trim()) {
@@ -1106,8 +1179,9 @@
         await refreshCurrentView();
         return;
       }
-      await invokeTool(action.event.name, args, action.event.name !== "upsert_item");
-      if (action.event.name === "upsert_item") {
+      const isMutation = action.event.name === "upsert_item" || action.event.name === "upsert_recurring_task";
+      await invokeTool(action.event.name, args, !isMutation);
+      if (isMutation) {
         await refreshCurrentView();
       }
     }
@@ -1129,6 +1203,40 @@
 
   function sendMcpNotification(method, params) {
     window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+  }
+
+  let lastSentWidth = 0;
+  let lastSentHeight = 0;
+  let sizeNotifyRaf = 0;
+
+  function notifySizeChanged() {
+    if (!mcpBridgeReady) return;
+    const rect = document.body.getBoundingClientRect();
+    const width = Math.ceil(Math.max(rect.width, document.documentElement.scrollWidth));
+    const height = Math.ceil(Math.max(rect.height, document.body.scrollHeight));
+    if (width <= 0 || height <= 0) return;
+    if (width === lastSentWidth && height === lastSentHeight) return;
+    lastSentWidth = width;
+    lastSentHeight = height;
+    sendMcpNotification("ui/notifications/size-changed", { width, height });
+  }
+
+  function scheduleSizeNotification() {
+    if (!mcpBridgeReady || sizeNotifyRaf) return;
+    sizeNotifyRaf = requestAnimationFrame(() => {
+      sizeNotifyRaf = 0;
+      notifySizeChanged();
+    });
+  }
+
+  function setupAutoResize() {
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => scheduleSizeNotification());
+      ro.observe(document.body);
+      ro.observe(document.documentElement);
+    }
+    window.addEventListener("resize", scheduleSizeNotification);
+    scheduleSizeNotification();
   }
 
   window.addEventListener("message", (ev) => {
@@ -1188,6 +1296,14 @@
     for (const btn of document.querySelectorAll(".queue-tab")) {
       btn.classList.toggle("active", btn.dataset.view === view);
     }
+    const isRecurring = view === "recurring";
+    document.getElementById("toggle-recurring-form-btn").classList.toggle("hidden", !isRecurring);
+    document.getElementById("toggle-form-btn").classList.toggle("hidden", isRecurring);
+    if (isRecurring) {
+      document.getElementById("upsert-drawer").classList.add("hidden");
+    } else {
+      document.getElementById("recurring-drawer").classList.add("hidden");
+    }
   }
 
   async function refreshCurrentView() {
@@ -1196,6 +1312,12 @@
       await invokeTool("list_queues", {
         identity,
         all_owners: allOwnersInput.checked,
+      });
+    } else if (currentView === "recurring") {
+      await invokeTool("list_recurring_tasks", {
+        identity,
+        all_owners: allOwnersInput.checked,
+        include_paused: true,
       });
     } else {
       await invokeTool("get_queue", {
@@ -1217,7 +1339,7 @@
   // --- UI Event Listeners & Drop Targets on Top Queue Tabs ---
   document.querySelectorAll(".queue-tab").forEach((btn) => {
     const view = btn.dataset.view;
-    if (view && view !== "queues") {
+    if (view && view !== "queues" && view !== "recurring") {
       btn.addEventListener("dragover", (e) => {
         e.preventDefault();
         btn.classList.add("drag-over");
@@ -1271,6 +1393,7 @@
     const identity = identityInput.value.trim() || "muncus";
     const linksRaw = document.getElementById("form-links").value.trim();
     const links = linksRaw ? linksRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+    const deliverAtVal = document.getElementById("form-deliver-at").value.trim();
     const args = {
       identity,
       title: document.getElementById("form-title").value.trim(),
@@ -1280,9 +1403,52 @@
       text: document.getElementById("form-text").value.trim(),
       links,
     };
+    if (deliverAtVal) {
+      if (/^(@?in\s+|\+)/i.test(deliverAtVal)) {
+        args.deliver_at = deliverAtVal;
+      } else {
+        const parsedMs = Date.parse(deliverAtVal);
+        args.deliver_at = Number.isNaN(parsedMs) ? deliverAtVal : new Date(parsedMs).toISOString();
+      }
+    }
     await invokeTool("upsert_item", args, false);
     upsertDrawer.reset();
     upsertDrawer.classList.add("hidden");
+    await refreshCurrentView();
+  });
+
+  const recurringDrawer = document.getElementById("recurring-drawer");
+  document.getElementById("toggle-recurring-form-btn").addEventListener("click", () => {
+    recurringDrawer.classList.toggle("hidden");
+  });
+  document.getElementById("cancel-recurring-form-btn").addEventListener("click", () => {
+    recurringDrawer.classList.add("hidden");
+  });
+
+  document.getElementById("rec-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.shiftKey) {
+      e.preventDefault();
+      recurringDrawer.requestSubmit();
+    }
+  });
+
+  recurringDrawer.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const identity = identityInput.value.trim() || "muncus";
+    const linksRaw = document.getElementById("rec-links").value.trim();
+    const links = linksRaw ? linksRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+    const args = {
+      identity,
+      title: document.getElementById("rec-title").value.trim(),
+      schedule: document.getElementById("rec-schedule").value.trim(),
+      owner: document.getElementById("rec-owner").value.trim(),
+      assignee: document.getElementById("rec-assignee").value.trim(),
+      text: document.getElementById("rec-text").value.trim(),
+      links,
+    };
+    await invokeTool("upsert_recurring_task", args, false);
+    recurringDrawer.reset();
+    recurringDrawer.classList.add("hidden");
     await refreshCurrentView();
   });
 
@@ -1303,6 +1469,7 @@
         mcpBridgeReady = true;
         modeBadge.textContent = "MCP App • A2UI v1.0";
         sendMcpNotification("ui/notifications/initialized", {});
+        setupAutoResize();
         setStatus("Connected to MCP Host");
         return;
       } catch (_) {

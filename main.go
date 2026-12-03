@@ -27,6 +27,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/muncus/qmcp/queue"
+	"github.com/muncus/qmcp/queue/firestore"
 	"github.com/muncus/qmcp/server"
 )
 
@@ -39,7 +40,7 @@ func main() {
 	defaultFirestoreProject := os.Getenv("QMCP_FIRESTORE_PROJECT")
 	defaultFirestoreCollection := os.Getenv("QMCP_FIRESTORE_COLLECTION")
 	if defaultFirestoreCollection == "" {
-		defaultFirestoreCollection = queue.DefaultFirestoreCollection
+		defaultFirestoreCollection = firestore.DefaultFirestoreCollection
 	}
 
 	storeFile := flag.String("store-file", defaultStoreFile, "Path to the JSONL persistence file (or set QMCP_STORE_FILE)")
@@ -54,7 +55,7 @@ func main() {
 
 	var store queue.Store
 	if *firestoreProject != "" {
-		fsStore, err := queue.NewFirestoreStore(ctx, *firestoreProject, *firestoreCollection)
+		fsStore, err := firestore.NewFirestoreStore(ctx, *firestoreProject, *firestoreCollection)
 		if err != nil {
 			log.Fatalf("Failed to initialize Firestore store: %v", err)
 		}
@@ -69,6 +70,9 @@ func main() {
 	}
 
 	srv := server.New(store)
+	queue.StartScheduler(ctx, store, queue.DefaultSchedulerInterval, func(err error) {
+		log.Printf("recurring scheduler error: %v", err)
+	})
 
 	if *httpAddr != "" {
 		httpServer := &http.Server{

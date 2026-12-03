@@ -106,9 +106,11 @@ func collectIdentities(caller string, items ...queue.Item) []string {
 }
 
 const (
-	SurfaceQueuesID = "qmcp-queues"
-	SurfaceQueueID  = "qmcp-queue"
-	SurfaceItemID   = "qmcp-item"
+	SurfaceQueuesID        = "qmcp-queues"
+	SurfaceQueueID         = "qmcp-queue"
+	SurfaceItemID          = "qmcp-item"
+	SurfaceRecurringID     = "qmcp-recurring"
+	SurfaceRecurringTaskID = "qmcp-recurring-task"
 )
 
 // BuildQueuesSummarySurface builds a multi-column A2UI Kanban board surface
@@ -124,7 +126,7 @@ func BuildQueuesSummarySurface(identity string, queues []queue.QueueSummary, ite
 
 	laneIdx := 0
 	for _, q := range queues {
-		if q.Name == queue.QueueArchive {
+		if q.Name == queue.QueueArchive || q.Name == queue.QueueScheduled {
 			continue
 		}
 		i := laneIdx
@@ -353,6 +355,9 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 	surf = surf.Add(a2uibuild.Text(titleID, a2ui.StringBinding(dataPath+"/title")))
 
 	metaStr := fmt.Sprintf("status: %s", it.Status)
+	if !it.DeliverAt.IsZero() {
+		metaStr += fmt.Sprintf(" • deliver: %s", it.DeliverAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	if it.Assignee != "" {
 		metaStr += fmt.Sprintf(" • assignee: %s", it.Assignee)
 	}
@@ -391,6 +396,9 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 	if it.Assignee != "" {
 		modalMetaStr += fmt.Sprintf(" • assignee: %s", it.Assignee)
 	}
+	if !it.DeliverAt.IsZero() {
+		modalMetaStr += fmt.Sprintf(" • deliver: %s", it.DeliverAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
 	modalMetaStr += fmt.Sprintf(" • updated: %s", it.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"))
 	surf = addCaptionText(surf, modalMetaID, modalMetaStr)
 	surf = surf.Add(a2uibuild.Divider(modalDivID))
@@ -421,6 +429,7 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 		{Label: a2ui.StringLiteral("Inbox"), Value: string(queue.QueueInbox)},
 		{Label: a2ui.StringLiteral("Outbox"), Value: string(queue.QueueOutbox)},
 		{Label: a2ui.StringLiteral("Needs Attention"), Value: string(queue.QueueNeedsAttention)},
+		{Label: a2ui.StringLiteral("Scheduled"), Value: string(queue.QueueScheduled)},
 		{Label: a2ui.StringLiteral("Archive"), Value: string(queue.QueueArchive)},
 	}, a2ui.StringListBinding(dataPath+"/queue_list"))
 	queuePicker.ChoicePicker.Label = new(a2ui.StringLiteral("Queue"))
@@ -453,6 +462,12 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 	editMetaRowID := prefix + "-edit-meta-row"
 	surf = surf.Add(a2uibuild.Row(editMetaRowID, a2uibuild.Children(editQueueID, editStatusID, editAssigneeID)))
 
+	editDeliverAtID := prefix + "-edit-deliver-at-input"
+	deliverAtField := a2uibuild.TextField(editDeliverAtID, a2ui.StringLiteral("Deliver At (e.g. in 1h, @in 30m, or RFC3339 UTC)"))
+	deliverAtField.TextField.Value = new(a2ui.StringBinding(dataPath + "/deliver_at"))
+	deliverAtField.TextField.Placeholder = new(a2ui.StringLiteral("Optional, e.g. in 1h, @in 30m, or 2026-11-25T17:00:00Z"))
+	surf = surf.Add(deliverAtField)
+
 	editTextInputID := prefix + "-edit-text-input"
 	editTextField := a2uibuild.TextField(editTextInputID, a2ui.StringLiteral("Description (Markdown supported)"))
 	editTextField.TextField.Value = new(a2ui.StringBinding(dataPath + "/text"))
@@ -466,10 +481,11 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 	editCtx["queue"] = a2ui.ValueBinding(dataPath + "/queue")
 	editCtx["status"] = a2ui.ValueBinding(dataPath + "/status")
 	editCtx["assignee"] = a2ui.ValueBinding(dataPath + "/assignee")
+	editCtx["deliver_at"] = a2ui.ValueBinding(dataPath + "/deliver_at")
 	editCtx["text"] = a2ui.ValueBinding(dataPath + "/text")
 	surf = addActionBtn(surf, saveTextBtnID, saveTextLblID, "Save Changes", a2ui.ButtonVariantPrimary, "upsert_item", editCtx)
 
-	surf = surf.Add(a2uibuild.Column(editTextColID, a2uibuild.Children(editMetaRowID, editTextInputID, saveTextBtnID)))
+	surf = surf.Add(a2uibuild.Column(editTextColID, a2uibuild.Children(editMetaRowID, editDeliverAtID, editTextInputID, saveTextBtnID)))
 
 	surf = surf.Add(a2uibuild.Tabs(modalTabsID, []a2ui.TabDef{
 		{Title: a2ui.StringLiteral("View"), Child: modalViewColID},
@@ -598,6 +614,10 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 }
 
 func itemToDataMap(it queue.Item) map[string]any {
+	deliverAtStr := ""
+	if !it.DeliverAt.IsZero() {
+		deliverAtStr = it.DeliverAt.UTC().Format(time.RFC3339)
+	}
 	m := map[string]any{
 		"id":            it.ID,
 		"title":         it.Title,
@@ -608,6 +628,7 @@ func itemToDataMap(it queue.Item) map[string]any {
 		"position":      it.Position,
 		"owner":         it.Owner,
 		"assignee":      it.Assignee,
+		"deliver_at":    deliverAtStr,
 		"updated_at":    it.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		"text":          it.Text,
 		"draft_comment": "",
@@ -649,4 +670,292 @@ func toolResultWithA2UI[Out any](uri string, out Out, msgs []a2ui.AgentMessage) 
 		},
 	}
 	return res, out, nil
+}
+
+// BuildRecurringTasksSurface builds an A2UI surface listing recurring tasks
+// with Pause/Resume actions and a View/Edit modal for each task.
+func BuildRecurringTasksSurface(identity string, tasks []queue.RecurringTask) []a2ui.AgentMessage {
+	surf := a2uibuild.NewSurface(SurfaceRecurringID, a2ui.BasicCatalogID)
+
+	surf = surf.Add(a2uibuild.Text("header", a2ui.StringBinding("/title")))
+	surf = surf.Add(a2uibuild.Divider("header-divider"))
+
+	taskIDs := make([]string, 0, len(tasks))
+	taskData := make([]any, 0, len(tasks))
+
+	for i, task := range tasks {
+		prefix := fmt.Sprintf("rec-%d", i)
+		dataPath := fmt.Sprintf("/tasks/%d", i)
+		surf = addRecurringCardComponents(surf, identity, prefix, dataPath, task, false)
+		taskIDs = append(taskIDs, prefix)
+		taskData = append(taskData, recurringTaskToDataMap(task))
+	}
+
+	if len(taskIDs) == 0 {
+		surf = addCaptionText(surf, "empty-msg", "(no recurring tasks)")
+		taskIDs = append(taskIDs, "empty-msg")
+	}
+
+	surf = surf.Add(a2uibuild.Column("tasks-list", a2uibuild.Children(taskIDs...)))
+	surf = surf.Add(a2uibuild.Column(a2uistate.RootID, a2uibuild.Children("header", "header-divider", "tasks-list")))
+
+	surf = surf.WithData(map[string]any{
+		"title":      fmt.Sprintf("Recurring Tasks (%d)", len(tasks)),
+		"identity":   identity,
+		"identities": collectRecurringIdentities(identity, tasks),
+		"tasks":      taskData,
+	})
+	return surf.Messages()
+}
+
+// BuildRecurringTaskSurface builds an A2UI surface for a single recurring task.
+func BuildRecurringTaskSurface(identity string, task queue.RecurringTask) []a2ui.AgentMessage {
+	surf := a2uibuild.NewSurface(SurfaceRecurringTaskID, a2ui.BasicCatalogID)
+	surf = addRecurringCardComponents(surf, identity, "rec", "/task", task, true)
+
+	surf = surf.WithData(map[string]any{
+		"identity":   identity,
+		"identities": collectRecurringIdentities(identity, []queue.RecurringTask{task}),
+		"task":       recurringTaskToDataMap(task),
+	})
+	return surf.Messages()
+}
+
+func addRecurringCardComponents(surf a2uibuild.Surface, identity, prefix, dataPath string, task queue.RecurringTask, isRoot bool) a2uibuild.Surface {
+	titleID := prefix + "-title"
+	metaID := prefix + "-meta"
+	colID := prefix + "-col"
+	actionsID := prefix + "-actions"
+	modalID := prefix + "-detail-modal"
+	modalContentID := prefix + "-modal-content"
+
+	surf = surf.Add(a2uibuild.Text(titleID, a2ui.StringBinding(dataPath+"/title")))
+
+	metaStr := fmt.Sprintf("schedule: %s", task.Schedule)
+	if task.Paused {
+		metaStr += " • PAUSED"
+	} else if !task.NextRunAt.IsZero() {
+		metaStr += fmt.Sprintf(" • next: %s", task.NextRunAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
+	if !task.LastRunAt.IsZero() {
+		metaStr += fmt.Sprintf(" • last: %s", task.LastRunAt.UTC().Format("2006-01-02 15:04 UTC"))
+	}
+	if task.Assignee != "" {
+		metaStr += fmt.Sprintf(" • assignee: %s", task.Assignee)
+	}
+	surf = addCaptionText(surf, metaID, metaStr)
+
+	colChildren := []string{modalID, metaID}
+	if task.Text != "" {
+		textID := prefix + "-text"
+		surf = addMarkdownText(surf, textID, a2ui.StringBinding(dataPath+"/text_preview"), truncateCardText(task.Text))
+		colChildren = append(colChildren, textID)
+	}
+
+	// Modal content: title, View/Edit Tabs
+	modalTitleID := prefix + "-modal-title"
+	modalMetaID := prefix + "-modal-meta"
+	modalDivID := prefix + "-modal-divider"
+	modalViewColID := prefix + "-modal-view-col"
+	editColID := prefix + "-edit-col"
+	modalTabsID := prefix + "-modal-tabs"
+
+	surf = surf.Add(a2uibuild.Text(modalTitleID, a2ui.StringBinding(dataPath+"/title")))
+
+	modalMetaStr := fmt.Sprintf("ID: %s • schedule: %s • owner: %s", task.ID, task.Schedule, task.Owner)
+	if task.Assignee != "" {
+		modalMetaStr += fmt.Sprintf(" • assignee: %s", task.Assignee)
+	}
+	if task.Paused {
+		modalMetaStr += " • status: paused"
+	} else if !task.NextRunAt.IsZero() {
+		modalMetaStr += fmt.Sprintf(" • next: %s", task.NextRunAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	if !task.LastRunAt.IsZero() {
+		modalMetaStr += fmt.Sprintf(" • last: %s", task.LastRunAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	modalMetaStr += fmt.Sprintf(" • updated: %s", task.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"))
+	surf = addCaptionText(surf, modalMetaID, modalMetaStr)
+	surf = surf.Add(a2uibuild.Divider(modalDivID))
+
+	viewChildren := []string{modalMetaID, modalDivID}
+	if task.Text != "" {
+		modalTextID := prefix + "-modal-text"
+		surf = addMarkdownText(surf, modalTextID, a2ui.StringBinding(dataPath+"/text"), task.Text)
+		viewChildren = append(viewChildren, modalTextID)
+	}
+	if len(task.Data) > 0 {
+		if rawData, err := json.MarshalIndent(task.Data, "", "  "); err == nil {
+			modalDataID := prefix + "-modal-data"
+			surf = addMarkdownText(surf, modalDataID, a2ui.StringLiteral(string(rawData)), "```json\n"+string(rawData)+"\n```")
+			viewChildren = append(viewChildren, modalDataID)
+		}
+	}
+	if len(task.Links) > 0 {
+		modalLinksRowID := prefix + "-modal-links"
+		surf = addLinksRow(surf, modalLinksRowID, prefix+"-modal-link", task.Links)
+		viewChildren = append(viewChildren, modalLinksRowID)
+	}
+	surf = surf.Add(a2uibuild.Column(modalViewColID, a2uibuild.Children(viewChildren...)))
+
+	// Edit tab inside the Modal
+	editTitleID := prefix + "-edit-title-input"
+	titleField := a2uibuild.TextField(editTitleID, a2ui.StringLiteral("Title"))
+	titleField.TextField.Value = new(a2ui.StringBinding(dataPath + "/title"))
+	surf = surf.Add(titleField)
+
+	editScheduleID := prefix + "-edit-schedule-input"
+	scheduleField := a2uibuild.TextField(editScheduleID, a2ui.StringLiteral("Schedule (UTC cron or @every/@hourly/@daily)"))
+	scheduleField.TextField.Value = new(a2ui.StringBinding(dataPath + "/schedule"))
+	scheduleField.TextField.Placeholder = new(a2ui.StringLiteral("0 9 * * 1-5 or @every 1h"))
+	surf = surf.Add(scheduleField)
+
+	editAssigneeID := prefix + "-edit-assignee-input"
+	assigneeField := a2uibuild.TextField(editAssigneeID, a2ui.StringLiteral("Assignee"))
+	assigneeField.TextField.Value = new(a2ui.StringBinding(dataPath + "/assignee"))
+	assigneeField.TextField.Placeholder = new(a2ui.StringLiteral("Default assignee..."))
+	assigneeField.Metadata = &a2ui.Metadata{
+		Extensions: map[string]any{
+			"qmcp_autocomplete": "identities",
+		},
+	}
+	surf = surf.Add(assigneeField)
+
+	editMetaRowID := prefix + "-edit-meta-row"
+	surf = surf.Add(a2uibuild.Row(editMetaRowID, a2uibuild.Children(editScheduleID, editAssigneeID)))
+
+	editPausedID := prefix + "-edit-paused-input"
+	surf = surf.Add(a2uibuild.CheckBox(editPausedID, a2ui.StringLiteral("Paused"), a2ui.BoolBinding(dataPath+"/paused")))
+
+	editTextID := prefix + "-edit-text-input"
+	textField := a2uibuild.TextField(editTextID, a2ui.StringLiteral("Description (Markdown supported)"))
+	textField.TextField.Value = new(a2ui.StringBinding(dataPath + "/text"))
+	textField.TextField.Placeholder = new(a2ui.StringLiteral("Task description..."))
+	textField.TextField.Variant = a2ui.TextFieldVariantLongText
+	surf = surf.Add(textField)
+
+	editSaveID := prefix + "-edit-save-btn"
+	editSaveLblID := prefix + "-edit-save-label"
+	surf = addActionBtn(surf, editSaveID, editSaveLblID, "Save Changes", a2ui.ButtonVariantPrimary, "upsert_recurring_task", map[string]a2ui.DynamicValue{
+		"identity": a2ui.ValueString(identity),
+		"id":       a2ui.ValueString(task.ID),
+		"owner":    a2ui.ValueString(task.Owner),
+		"title":    a2ui.ValueBinding(dataPath + "/title"),
+		"schedule": a2ui.ValueBinding(dataPath + "/schedule"),
+		"assignee": a2ui.ValueBinding(dataPath + "/assignee"),
+		"paused":   a2ui.ValueBinding(dataPath + "/paused"),
+		"text":     a2ui.ValueBinding(dataPath + "/text"),
+	})
+
+	surf = surf.Add(a2uibuild.Column(editColID, a2uibuild.Children(editTitleID, editMetaRowID, editPausedID, editTextID, editSaveID)))
+
+	tabsComp := a2uibuild.Tabs(modalTabsID, []a2ui.TabDef{
+		{Title: a2ui.StringLiteral("View"), Child: modalViewColID},
+		{Title: a2ui.StringLiteral("✎ Edit"), Child: editColID},
+	})
+	surf = surf.Add(tabsComp)
+
+	surf = surf.Add(a2uibuild.Column(modalContentID, a2uibuild.Children(modalTitleID, modalTabsID)))
+	modalComp := a2uibuild.Modal(modalID, titleID, modalContentID)
+	modalComp.Metadata = &a2ui.Metadata{
+		Extensions: map[string]any{
+			"qmcp_item_id": task.ID,
+		},
+	}
+	surf = surf.Add(modalComp)
+
+	pauseLabel := "Pause"
+	if task.Paused {
+		pauseLabel = "Resume"
+	}
+	toggleBtnID := prefix + "-toggle-pause-btn"
+	toggleLblID := prefix + "-toggle-pause-label"
+	surf = addActionBtn(surf, toggleBtnID, toggleLblID, pauseLabel, "", "upsert_recurring_task", map[string]a2ui.DynamicValue{
+		"identity": a2ui.ValueString(identity),
+		"id":       a2ui.ValueString(task.ID),
+		"owner":    a2ui.ValueString(task.Owner),
+		"title":    a2ui.ValueString(task.Title),
+		"schedule": a2ui.ValueString(task.Schedule),
+		"assignee": a2ui.ValueString(task.Assignee),
+		"paused":   a2ui.ValueBool(!task.Paused),
+		"text":     a2ui.ValueString(task.Text),
+	})
+
+	surf = surf.Add(a2uibuild.Row(actionsID, a2uibuild.Children(toggleBtnID)))
+	colChildren = append(colChildren, actionsID)
+	surf = surf.Add(a2uibuild.Column(colID, a2uibuild.Children(colChildren...)))
+
+	cardID := prefix
+	if isRoot {
+		cardID = a2uistate.RootID
+	}
+	return surf.Add(a2uibuild.Card(cardID, colID))
+}
+
+func recurringTaskToDataMap(task queue.RecurringTask) map[string]any {
+	m := map[string]any{
+		"id":         task.ID,
+		"title":      task.Title,
+		"text":       task.Text,
+		"owner":      task.Owner,
+		"assignee":   task.Assignee,
+		"schedule":   task.Schedule,
+		"paused":     task.Paused,
+		"updated_at": task.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"),
+	}
+	if !task.NextRunAt.IsZero() {
+		m["next_run_at"] = task.NextRunAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if !task.LastRunAt.IsZero() {
+		m["last_run_at"] = task.LastRunAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if task.Text != "" {
+		m["text_preview"] = truncateCardText(task.Text)
+	}
+	if len(task.Data) > 0 {
+		m["data"] = task.Data
+	}
+	if len(task.Links) > 0 {
+		m["links"] = task.Links
+	}
+	return m
+}
+
+func collectRecurringIdentities(caller string, tasks []queue.RecurringTask) []string {
+	lastUsed := make(map[string]time.Time)
+	record := func(id string, ts time.Time) {
+		if id == "" {
+			return
+		}
+		if prev, ok := lastUsed[id]; !ok || ts.After(prev) {
+			lastUsed[id] = ts
+		}
+	}
+	if caller != "" {
+		var latest time.Time
+		for _, task := range tasks {
+			if task.UpdatedAt.After(latest) {
+				latest = task.UpdatedAt
+			}
+		}
+		record(caller, latest.Add(time.Nanosecond))
+	}
+	for _, task := range tasks {
+		record(task.Owner, task.UpdatedAt)
+		record(task.Assignee, task.UpdatedAt)
+	}
+	out := make([]string, 0, len(lastUsed))
+	for id := range lastUsed {
+		out = append(out, id)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if c := lastUsed[b].Compare(lastUsed[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	if len(out) > maxKnownIdentities {
+		out = out[:maxKnownIdentities]
+	}
+	return out
 }
