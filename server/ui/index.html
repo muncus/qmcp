@@ -417,9 +417,9 @@
 
     <div class="queue-tabs" id="nav-tabs">
       <button type="button" class="queue-tab active" data-view="queues">Overview (Kanban)</button>
+      <button type="button" class="queue-tab" data-view="Needs Attention">Needs Attention</button>
       <button type="button" class="queue-tab" data-view="Inbox">Inbox</button>
       <button type="button" class="queue-tab" data-view="Outbox">Outbox</button>
-      <button type="button" class="queue-tab" data-view="Needs Attention">Needs Attention</button>
       <button type="button" class="queue-tab" data-view="Scheduled">Scheduled</button>
       <button type="button" class="queue-tab" data-view="Archive">Archive</button>
       <button type="button" class="queue-tab" data-view="recurring">Recurring</button>
@@ -441,9 +441,9 @@
       <label class="form-field">
         Queue
         <select id="form-queue">
-          <option value="Inbox">Inbox</option>
-          <option value="Outbox">Outbox</option>
           <option value="Needs Attention">Needs Attention</option>
+          <option value="Inbox" selected>Inbox</option>
+          <option value="Outbox">Outbox</option>
           <option value="Scheduled">Scheduled</option>
           <option value="Archive">Archive</option>
         </select>

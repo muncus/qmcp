@@ -426,9 +426,9 @@ func addItemCardComponents(surf a2uibuild.Surface, identity, prefix, cardID, dat
 	// Edit Item tab inside the Modal (queue, status, assignee, text)
 	editQueueID := prefix + "-edit-queue-input"
 	queuePicker := a2uibuild.ChoicePicker(editQueueID, []a2ui.ChoiceOption{
+		{Label: a2ui.StringLiteral("Needs Attention"), Value: string(queue.QueueNeedsAttention)},
 		{Label: a2ui.StringLiteral("Inbox"), Value: string(queue.QueueInbox)},
 		{Label: a2ui.StringLiteral("Outbox"), Value: string(queue.QueueOutbox)},
-		{Label: a2ui.StringLiteral("Needs Attention"), Value: string(queue.QueueNeedsAttention)},
 		{Label: a2ui.StringLiteral("Scheduled"), Value: string(queue.QueueScheduled)},
 		{Label: a2ui.StringLiteral("Archive"), Value: string(queue.QueueArchive)},
 	}, a2ui.StringListBinding(dataPath+"/queue_list"))

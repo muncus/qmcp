@@ -11,7 +11,7 @@
 
 - **4 Standard Queues:** `Inbox`, `Outbox`, `Needs Attention`, and `Archive` (items marked `done` or `cancelled` auto-archive).
 - **A2UI v1.0 + MCP Apps (`ui://qmcp/board`):**
-  - 3-column Kanban Overview (`Inbox`, `Outbox`, `Needs Attention`) with drag-and-drop between queues and 1-indexed positions.
+  - 3-column Kanban Overview (`Needs Attention`, `Inbox`, `Outbox`) with drag-and-drop between queues and 1-indexed positions.
   - Truncated card previews (showing the latest comment if present, or item `text`) with server-side GitHub Flavored Markdown rendering (`goldmark`).
   - Single-item detail `a2ui.Modal` with full Markdown description, structured `data` inspector, links, and interactive comment thread (`add_comment`).
 - **Pluggable Storage Backends:**

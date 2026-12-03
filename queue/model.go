@@ -34,9 +34,9 @@ const (
 
 // StandardQueues defines the fixed set of queues in canonical order.
 var StandardQueues = []QueueName{
+	QueueNeedsAttention,
 	QueueInbox,
 	QueueOutbox,
-	QueueNeedsAttention,
 	QueueScheduled,
 	QueueArchive,
 }
@@ -46,7 +46,7 @@ func ValidateQueue(q QueueName) error {
 	if slices.Contains(StandardQueues, q) {
 		return nil
 	}
-	return fmt.Errorf("invalid queue %q (valid queues: Inbox, Outbox, Needs Attention, Scheduled, Archive)", q)
+	return fmt.Errorf("invalid queue %q (valid queues: Needs Attention, Inbox, Outbox, Scheduled, Archive)", q)
 }
 
 // Status represents the lifecycle state of an Item.

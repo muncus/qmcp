@@ -212,11 +212,14 @@ func TestJSONLStore_MultiUserFilteringAndPagination(t *testing.T) {
 	if len(summaries) != 5 {
 		t.Fatalf("expected 5 queues, got %d", len(summaries))
 	}
-	if summaries[0].Name != QueueInbox || summaries[0].TotalCount != 3 || summaries[0].CallerCount != 2 {
-		t.Errorf("unexpected Inbox summary for alice: %+v", summaries[0])
+	if summaries[0].Name != QueueNeedsAttention || summaries[0].TotalCount != 0 || summaries[0].CallerCount != 0 {
+		t.Errorf("unexpected Needs Attention summary for alice: %+v", summaries[0])
 	}
-	if summaries[1].Name != QueueOutbox || summaries[1].TotalCount != 1 || summaries[1].CallerCount != 0 {
-		t.Errorf("unexpected Outbox summary for alice: %+v", summaries[1])
+	if summaries[1].Name != QueueInbox || summaries[1].TotalCount != 3 || summaries[1].CallerCount != 2 {
+		t.Errorf("unexpected Inbox summary for alice: %+v", summaries[1])
+	}
+	if summaries[2].Name != QueueOutbox || summaries[2].TotalCount != 1 || summaries[2].CallerCount != 0 {
+		t.Errorf("unexpected Outbox summary for alice: %+v", summaries[2])
 	}
 
 	// Default GetQueue for alice returns only alice's 2 items.
@@ -301,8 +304,8 @@ func TestJSONLStore_OwnerAndAssigneeSplit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListQueues(%q) failed: %v", who, err)
 		}
-		if summaries[0].CallerCount != 1 {
-			t.Errorf("expected CallerCount=1 for %q, got %d", who, summaries[0].CallerCount)
+		if summaries[1].Name != QueueInbox || summaries[1].CallerCount != 1 {
+			t.Errorf("expected Inbox CallerCount=1 for %q, got %+v", who, summaries[1])
 		}
 		qItems, err := s.GetQueue(ctx, GetQueueOptions{Identity: who, Queue: QueueInbox})
 		if err != nil {

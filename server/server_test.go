@@ -214,51 +214,56 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 	if len(listed.Queues) != 5 {
 		t.Fatalf("expected 5 queues, got %d", len(listed.Queues))
 	}
-	if listed.Queues[0].Name != queue.QueueInbox || listed.Queues[0].TotalCount != 1 || listed.Queues[0].CallerCount != 1 {
-		t.Errorf("unexpected Inbox counts: %+v", listed.Queues[0])
+	if listed.Queues[0].Name != queue.QueueNeedsAttention {
+		t.Errorf("expected Needs Attention to be leftmost queue, got %+v", listed.Queues[0])
+	}
+	if listed.Queues[1].Name != queue.QueueInbox || listed.Queues[1].TotalCount != 1 || listed.Queues[1].CallerCount != 1 {
+		t.Errorf("unexpected Inbox counts: %+v", listed.Queues[1])
 	}
 	boardSurf := assertValidA2UIResource(t, validator, listRes, SurfaceQueuesID)
 	if boardRow, ok := boardSurf.Component("kanban-board"); !ok || boardRow.Row == nil || len(boardRow.Row.Children.IDs) != 3 {
 		t.Errorf("expected kanban-board Row with 3 lanes, got %+v (ok=%v)", boardRow, ok)
 	}
-	if laneCard, ok := boardSurf.Component("lane-0-card"); !ok || laneCard.Metadata == nil || laneCard.Metadata.Extensions["qmcp_drop_zone"] == nil {
-		t.Errorf("expected lane-0-card with qmcp_drop_zone metadata extension, got %+v", laneCard)
+	if lane0Card, ok := boardSurf.Component("lane-0-card"); !ok || lane0Card.Metadata == nil || lane0Card.Metadata.Extensions["qmcp_drop_zone"] == nil {
+		t.Errorf("expected lane-0-card with qmcp_drop_zone metadata extension, got %+v", lane0Card)
+	} else if dz, ok := lane0Card.Metadata.Extensions["qmcp_drop_zone"].(map[string]any); !ok || dz["queue"] != string(queue.QueueNeedsAttention) {
+		t.Errorf("expected lane-0-card drop zone to be Needs Attention, got %+v", lane0Card.Metadata.Extensions["qmcp_drop_zone"])
 	}
-	if itemCard, ok := boardSurf.Component("lane-0-item-0-card"); !ok || itemCard.Metadata == nil || itemCard.Metadata.Extensions["qmcp_draggable"] == nil {
-		t.Errorf("expected lane-0-item-0-card with qmcp_draggable metadata extension, got %+v", itemCard)
+	if itemCard, ok := boardSurf.Component("lane-1-item-0-card"); !ok || itemCard.Metadata == nil || itemCard.Metadata.Extensions["qmcp_draggable"] == nil {
+		t.Errorf("expected lane-1-item-0-card with qmcp_draggable metadata extension, got %+v", itemCard)
 	}
-	if cardText, ok := boardSurf.Component("lane-0-item-0-text"); !ok || cardText.Metadata == nil || strings.Contains(cardText.Metadata.Extensions["qmcp_html"].(string), "TAIL_MARKER_BEYOND_200_CHARS") {
+	if cardText, ok := boardSurf.Component("lane-1-item-0-text"); !ok || cardText.Metadata == nil || strings.Contains(cardText.Metadata.Extensions["qmcp_html"].(string), "TAIL_MARKER_BEYOND_200_CHARS") {
 		t.Errorf("expected truncated server-rendered HTML on board card, got %+v", cardText)
 	}
-	if modalComp, ok := boardSurf.Component("lane-0-item-0-detail-modal"); !ok || modalComp.Modal == nil || modalComp.Modal.Content != "lane-0-item-0-modal-content" {
+	if modalComp, ok := boardSurf.Component("lane-1-item-0-detail-modal"); !ok || modalComp.Modal == nil || modalComp.Modal.Content != "lane-1-item-0-modal-content" {
 		t.Errorf("expected A2UI Modal component on card, got %+v", modalComp)
 	}
-	if queuePicker, ok := boardSurf.Component("lane-0-item-0-edit-queue-input"); !ok || queuePicker.ChoicePicker == nil || len(queuePicker.ChoicePicker.Options) != 5 {
+	if queuePicker, ok := boardSurf.Component("lane-1-item-0-edit-queue-input"); !ok || queuePicker.ChoicePicker == nil || len(queuePicker.ChoicePicker.Options) != 5 {
 		t.Errorf("expected queue ChoicePicker in modal edit view, got %+v", queuePicker)
 	}
-	if statusPicker, ok := boardSurf.Component("lane-0-item-0-edit-status-input"); !ok || statusPicker.ChoicePicker == nil || len(statusPicker.ChoicePicker.Options) != 5 {
+	if statusPicker, ok := boardSurf.Component("lane-1-item-0-edit-status-input"); !ok || statusPicker.ChoicePicker == nil || len(statusPicker.ChoicePicker.Options) != 5 {
 		t.Errorf("expected status ChoicePicker in modal edit view, got %+v", statusPicker)
 	}
-	if assigneeInput, ok := boardSurf.Component("lane-0-item-0-edit-assignee-input"); !ok || assigneeInput.TextField == nil || assigneeInput.Metadata == nil || assigneeInput.Metadata.Extensions["qmcp_autocomplete"] != "identities" {
+	if assigneeInput, ok := boardSurf.Component("lane-1-item-0-edit-assignee-input"); !ok || assigneeInput.TextField == nil || assigneeInput.Metadata == nil || assigneeInput.Metadata.Extensions["qmcp_autocomplete"] != "identities" {
 		t.Errorf("expected assignee TextField with qmcp_autocomplete='identities' in modal edit view, got %+v", assigneeInput)
 	}
 	if ids, ok := boardSurf.Data().Get("/identities"); !ok || ids == nil {
 		t.Errorf("expected /identities in A2UI surface data model, got %+v (ok=%v)", ids, ok)
 	}
-	if modalTabs, ok := boardSurf.Component("lane-0-item-0-modal-tabs"); !ok || modalTabs.Tabs == nil || len(modalTabs.Tabs.Tabs) != 2 {
+	if modalTabs, ok := boardSurf.Component("lane-1-item-0-modal-tabs"); !ok || modalTabs.Tabs == nil || len(modalTabs.Tabs.Tabs) != 2 {
 		t.Errorf("expected A2UI Tabs component with View and Edit tabs in modal, got %+v", modalTabs)
 	} else if gotEditTab, _ := boardSurf.Data().ResolveString(modalTabs.Tabs.Tabs[1].Title, ""); !strings.Contains(gotEditTab, "✎") {
 		t.Errorf("expected pencil icon '✎' on Edit tab title, got %q", gotEditTab)
 	}
-	if doneIcon, ok := boardSurf.Component("lane-0-item-0-done-icon"); !ok || doneIcon.Icon == nil || doneIcon.Icon.Name.Name == nil || *doneIcon.Icon.Name.Name != a2ui.IconFolder {
+	if doneIcon, ok := boardSurf.Component("lane-1-item-0-done-icon"); !ok || doneIcon.Icon == nil || doneIcon.Icon.Name.Name == nil || *doneIcon.Icon.Name.Name != a2ui.IconFolder {
 		t.Errorf("expected done-icon A2UI Icon component, got %+v", doneIcon)
 	}
-	if doneLbl, ok := boardSurf.Component("lane-0-item-0-done-label"); !ok || doneLbl.Text == nil {
+	if doneLbl, ok := boardSurf.Component("lane-1-item-0-done-label"); !ok || doneLbl.Text == nil {
 		t.Errorf("expected done-label component, got %+v", doneLbl)
 	} else if gotDone, _ := boardSurf.Data().ResolveString(doneLbl.Text.Text, ""); !strings.Contains(gotDone, "Archive") {
 		t.Errorf("expected Archive button label, got %q", gotDone)
 	}
-	if actionsRow, ok := boardSurf.Component("lane-0-item-0-actions"); !ok || actionsRow.Row == nil {
+	if actionsRow, ok := boardSurf.Component("lane-1-item-0-actions"); !ok || actionsRow.Row == nil {
 		t.Errorf("expected actions row on card, got %+v", actionsRow)
 	} else {
 		for _, cid := range actionsRow.Row.Children.IDs {
@@ -267,15 +272,15 @@ func TestMCPServer_EndToEnd(t *testing.T) {
 			}
 		}
 	}
-	if modalText, ok := boardSurf.Component("lane-0-item-0-modal-text"); !ok || modalText.Metadata == nil || !strings.Contains(modalText.Metadata.Extensions["qmcp_html"].(string), "TAIL_MARKER_BEYOND_200_CHARS") {
+	if modalText, ok := boardSurf.Component("lane-1-item-0-modal-text"); !ok || modalText.Metadata == nil || !strings.Contains(modalText.Metadata.Extensions["qmcp_html"].(string), "TAIL_MARKER_BEYOND_200_CHARS") {
 		t.Errorf("expected full untruncated server-rendered HTML inside Modal, got %+v", modalText)
 	}
-	if cardMeta, ok := boardSurf.Component("lane-0-item-0-meta"); !ok || cardMeta.Text == nil {
+	if cardMeta, ok := boardSurf.Component("lane-1-item-0-meta"); !ok || cardMeta.Text == nil {
 		t.Errorf("expected card meta component, got %+v", cardMeta)
 	} else if gotMeta, _ := boardSurf.Data().ResolveString(cardMeta.Text.Text, ""); strings.Contains(gotMeta, "#1") || strings.Contains(gotMeta, "Inbox") || strings.Contains(gotMeta, "owner:") {
 		t.Errorf("expected card meta not to display position, queue, or owner, got %q", gotMeta)
 	}
-	if modalMeta, ok := boardSurf.Component("lane-0-item-0-modal-meta"); !ok || modalMeta.Text == nil {
+	if modalMeta, ok := boardSurf.Component("lane-1-item-0-modal-meta"); !ok || modalMeta.Text == nil {
 		t.Errorf("expected modal meta component, got %+v", modalMeta)
 	} else if gotModalMeta, _ := boardSurf.Data().ResolveString(modalMeta.Text.Text, ""); strings.Contains(gotModalMeta, "#1") {
 		t.Errorf("expected modal meta not to display position number, got %q", gotModalMeta)
